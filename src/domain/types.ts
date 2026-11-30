@@ -192,7 +192,8 @@ export interface SceneObject {
 
 export interface Scene {
   version: number;
-  room: { widthM: number; depthM: number; heightM: number; source: DimsSource; note: string };
+  /** `finish` is a visual choice for the illustrative shell, not a venue fact. */
+  room: { widthM: number; depthM: number; heightM: number; source: DimsSource; note: string; finish?: 'wood' | 'carpet' | 'concrete' };
   objects: SceneObject[];
   assumptions: {
     stageFrontClearanceM: number;

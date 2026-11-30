@@ -1,13 +1,16 @@
-import { useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FIT_KINDS, STAGECRAFT_KINDS } from '../data/catalog';
 import { allProducts, deriveEvent, type Derived } from '../domain/derive';
 import { makeObject, nowIso, objectFromProduct, presetObjects, seatBlock, STAGE_PRESETS, uid, type StagePreset } from '../domain/factory';
 import type { DimsSource, Scene, SceneLayer, SceneObject, ShowEvent } from '../domain/types';
 import { footprintDistance, footprintOf, restingElevation, seatBlockSize } from '../engine/geometry';
 import { inputList, patchIssues } from '../engine/sceneAnalysis';
-import { formatArea } from '../engine/units';
+import { formatArea, formatLength } from '../engine/units';
 import { useStore } from '../state/store';
-import { CameraMode, Viewport } from '../studio/Viewport';
+import type { RenderStyle } from '../studio/environment';
+import { type CameraMode, Viewport, type ViewCommand, type ViewPreset } from '../studio/Viewport';
+import type { WalkHandle, WalkPose, WalkStatus } from '../studio/Walk';
+import { WalkOverlay } from '../studio/WalkOverlay';
 import { FidelityBadge } from './Venues';
 import { Empty, Field, Len, LengthInput, NeedEvent, NumInput, Panel, Tag, useFmtMoney, useWorkspaceData } from '../ui/kit';
 
@@ -164,10 +167,24 @@ function StudioInner({ ev }: { ev: ShowEvent }) {
   const [hidden, setHidden] = useState<Set<SceneLayer>>(new Set());
   const [labels, setLabels] = useState(true);
   const [tmode, setTmode] = useState<'translate' | 'rotate'>('translate');
-  const [walkSpeed, setWalkSpeed] = useState(2.5);
+  const [walkSpeed, setWalkSpeed] = useState(1.8);
   const [eye, setEye] = useState(1.6);
   const [snapName, setSnapName] = useState('');
+  const [look, setLook] = useState<RenderStyle>('design');
+  const [quality, setQuality] = useState<'high' | 'standard'>('high');
+  const [grid, setGrid] = useState(true);
+  const [viewCmd, setViewCmd] = useState<ViewCommand>({ nonce: 0 });
+  const [mouseLook, setMouseLook] = useState(false);
+  const [walkStatus, setWalkStatus] = useState<WalkStatus>({ seat: null, tour: null, at: null });
+  const [isFull, setIsFull] = useState(false);
+  const reducedMotion = useStore((s) => s.settings.reducedMotion);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const wrapRef = useRef<HTMLElement | null>(null);
+  const walkRef = useRef<WalkHandle>(null);
+  const poseRef = useRef<WalkPose>({ x: 0, z: 0, yaw: 0, floorY: 0 });
+  const fmtLen = useCallback((m: number) => formatLength(m, units), [units]);
+  const endMouseLook = useCallback(() => setMouseLook(false), []);
+  const view = (preset: ViewPreset) => (setCam('perspective'), setViewCmd((v) => ({ preset, nonce: v.nonce + 1 })));
   const baseline = useRef<ShowEvent>(ev);
   const [baselineLabel, setBaselineLabel] = useState('when you opened the studio');
 
@@ -203,6 +220,9 @@ function StudioInner({ ev }: { ev: ShowEvent }) {
   const onSelect = (id: string | null, additive: boolean) => setSelected((cur) => (id == null ? [] : additive ? (cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id]) : [id]));
 
   const sel = scene.objects.filter((o) => selected.includes(o.id));
+  // Stable arrays so the 3D seat instances and the walk world are only rebuilt when the layout changes.
+  const usableSeats = derived.analysis.seating.usable;
+  const lostSeats = useMemo(() => derived.analysis.seating.lost.map((l) => l.seat), [derived]);
   const blockedSet = useMemo(() => new Set(derived.analysis.sightlines.blocked.map((b) => `${b.seat.blockId}:${b.seat.row}:${b.seat.col}`)), [derived]);
   const stage = scene.objects.find((o) => o.kind === 'stage_deck');
   const patchList = patchIssues(scene.objects);
@@ -221,6 +241,69 @@ function StudioInner({ ev }: { ev: ShowEvent }) {
     updateScene((s) => ({ ...s, objects: s.objects.map((o) => (selected.includes(o.id) ? { ...o, position: [o.position[0], o.position[1], z] } : o)) }), `align ${sel.length} objects`);
   };
 
+  const enterWalk = () => {
+    setSelected([]);
+    setCam('walk');
+  };
+  const exitWalk = () => {
+    setMouseLook(false);
+    setCam('perspective');
+  };
+  const toggleFull = () => {
+    if (document.fullscreenElement) void document.exitFullscreen();
+    else void wrapRef.current?.requestFullscreen?.().catch(() => {});
+  };
+  useEffect(() => {
+    const h = () => setIsFull(!!document.fullscreenElement);
+    document.addEventListener('fullscreenchange', h);
+    return () => document.removeEventListener('fullscreenchange', h);
+  }, []);
+
+  // Keyboard shortcuts for the design views (the walkthrough has its own keys).
+  const keyState = useRef({ selected, scene, cam });
+  keyState.current = { selected, scene, cam };
+  useEffect(() => {
+    const h = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) return;
+      const { selected: ids, scene: sc, cam: c } = keyState.current;
+      const mod = e.ctrlKey || e.metaKey;
+      const k = e.key.toLowerCase();
+      if (mod && k === 'z') return e.preventDefault(), e.shiftKey ? redo(ev.id) : undo(ev.id);
+      if (mod && k === 'y') return e.preventDefault(), redo(ev.id);
+      if (mod || e.altKey) return;
+      if (c === 'walk') {
+        if (k === 'escape' && !document.pointerLockElement) exitWalk();
+        return;
+      }
+      if (k === '1') return setCam('perspective');
+      if (k === '2') return setCam('top');
+      if (k === '3') return enterWalk();
+      if (k === 'm') return setTmode('translate');
+      if (k === 'r' && !ids.length) return setTmode('rotate');
+      if (k === 'escape') return setSelected([]);
+      const movable = sc.objects.filter((o) => ids.includes(o.id) && !o.locked);
+      if (!movable.length) return;
+      const idSet = new Set(movable.map((o) => o.id));
+      if (k === 'delete' || k === 'backspace') {
+        e.preventDefault();
+        updateScene((s) => ({ ...s, objects: s.objects.filter((o) => !idSet.has(o.id)) }), `delete ${movable.length === 1 ? movable[0].label : `${movable.length} objects`}`);
+        return setSelected([]);
+      }
+      if (k === 'f') return setViewCmd((v) => ({ focusId: movable[0].id, nonce: v.nonce + 1 }));
+      if (k === 'r') return updateScene((s) => ({ ...s, objects: s.objects.map((o) => (idSet.has(o.id) ? { ...o, rotationY: o.rotationY + ((e.shiftKey ? -15 : 15) * Math.PI) / 180 } : o)) }), 'rotate 15°', 'key-rotate');
+      const step = e.shiftKey ? 1 : 0.25;
+      const d = k === 'arrowleft' ? [-step, 0] : k === 'arrowright' ? [step, 0] : k === 'arrowup' ? [0, -step] : k === 'arrowdown' ? [0, step] : null;
+      if (d) {
+        e.preventDefault();
+        updateScene((s) => ({ ...s, objects: s.objects.map((o) => (idSet.has(o.id) ? { ...o, position: [o.position[0] + d[0], o.position[1], o.position[2] + d[1]] as SceneObject['position'] } : o)) }), 'nudge', 'key-nudge');
+      }
+    };
+    window.addEventListener('keydown', h);
+    return () => window.removeEventListener('keydown', h);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ev.id]);
+
   return (
     <div className="studio">
       <div className="studio-toolbar" role="toolbar" aria-label="Studio tools">
@@ -229,21 +312,44 @@ function StudioInner({ ev }: { ev: ShowEvent }) {
           <button className={mode === 'stagecraft' ? 'on' : ''} onClick={() => setMode('stagecraft')}>STAGECRAFT · technical</button>
         </div>
         <div className="seg" role="group" aria-label="Camera">
-          <button className={cam === 'perspective' ? 'on' : ''} onClick={() => setCam('perspective')}>Orbit</button>
-          <button className={cam === 'top' ? 'on' : ''} onClick={() => setCam('top')}>Plan (ortho)</button>
-          <button className={cam === 'walk' ? 'on' : ''} onClick={() => setCam('walk')}>Walk</button>
+          <button className={cam === 'perspective' ? 'on' : ''} onClick={() => setCam('perspective')} title="Orbit view (1)">Orbit</button>
+          <button className={cam === 'top' ? 'on' : ''} onClick={() => setCam('top')} title="Orthographic plan (2)">Plan</button>
+          <button className={cam === 'walk' ? 'on' : ''} onClick={enterWalk} title="Walk through at eye level (3)">Walk through</button>
         </div>
-        <div className="seg" role="group" aria-label="Transform">
-          <button className={tmode === 'translate' ? 'on' : ''} onClick={() => setTmode('translate')}>Move</button>
-          <button className={tmode === 'rotate' ? 'on' : ''} onClick={() => setTmode('rotate')}>Rotate</button>
+        <div className="seg" role="group" aria-label="Look">
+          <button className={look === 'design' ? 'on' : ''} onClick={() => setLook('design')} title="Daylight working view with analysis colours">Design</button>
+          <button className={look === 'show' ? 'on' : ''} onClick={() => setLook('show')} title="House lights down, stage wash up">Showtime</button>
         </div>
-        <button className="btn ghost sm" disabled={!canUndo} onClick={() => undo(ev.id)}>Undo</button>
-        <button className="btn ghost sm" disabled={!canRedo} onClick={() => redo(ev.id)}>Redo</button>
-        <label className="check small"><input type="checkbox" checked={labels} onChange={(e) => setLabels(e.target.checked)} /> Labels</label>
-        <button className="btn ghost sm" onClick={() => { const url = canvasRef.current?.toDataURL('image/png'); if (url) { const a = document.createElement('a'); a.href = url; a.download = `${ev.title.replace(/\s+/g, '_')}-${cam}.png`; a.click(); } }}>Screenshot</button>
+        {cam !== 'walk' && (
+          <div className="seg" role="group" aria-label="Tool">
+            <button className={tmode === 'translate' ? 'on' : ''} onClick={() => setTmode('translate')} title="Drag objects on the floor (M)">Move</button>
+            <button className={tmode === 'rotate' ? 'on' : ''} onClick={() => setTmode('rotate')} title="Rotate the selected object (R)">Rotate</button>
+          </div>
+        )}
+        {cam === 'perspective' && (
+          <div className="seg" role="group" aria-label="View presets">
+            <button onClick={() => view('iso')}>3D</button>
+            <button onClick={() => view('front')} title="From the back of the house">House</button>
+            <button onClick={() => view('side')}>Side</button>
+            <button onClick={() => view('stage')} title="From behind the stage">Stage</button>
+          </div>
+        )}
+        <button className="btn ghost sm" disabled={!canUndo} onClick={() => undo(ev.id)} title="Undo (Ctrl+Z)">Undo</button>
+        <button className="btn ghost sm" disabled={!canRedo} onClick={() => redo(ev.id)} title="Redo (Ctrl+Shift+Z)">Redo</button>
+        <details className="view-menu">
+          <summary className="btn ghost sm">View options</summary>
+          <div className="view-menu-body">
+            <label className="check small"><input type="checkbox" checked={labels} onChange={(e) => setLabels(e.target.checked)} /> Labels</label>
+            <label className="check small"><input type="checkbox" checked={grid} onChange={(e) => setGrid(e.target.checked)} /> 1 m floor grid</label>
+            <label className="check small"><input type="checkbox" checked={quality === 'high'} onChange={(e) => setQuality(e.target.checked ? 'high' : 'standard')} /> High-quality rendering</label>
+            <p className="small muted">Turn high quality off if the view stutters. Shortcuts: 1/2/3 cameras · arrows nudge · R rotate · F focus · Del delete.</p>
+          </div>
+        </details>
+        <button className="btn ghost sm" onClick={toggleFull}>{isFull ? 'Exit full screen' : 'Full screen'}</button>
+        <button className="btn ghost sm" onClick={() => { const url = canvasRef.current?.toDataURL('image/png'); if (url) { const a = document.createElement('a'); a.href = url; a.download = `${ev.title.replace(/\s+/g, '_')}-${cam}-${look}.png`; a.click(); } }}>Screenshot</button>
         <FidelityBadge f={derived.analysis.fidelity} />
       </div>
-      <div className="studio-body">
+      <div className={`studio-body ${cam === 'walk' ? 'walking' : ''}`}>
         <aside className="studio-left">
           <Panel title={mode === 'fit' ? 'Space items' : 'Technical items'}>
             <Palette mode={mode} add={add} />
@@ -276,20 +382,22 @@ function StudioInner({ ev }: { ev: ShowEvent }) {
             </ul>
           </Panel>
         </aside>
-        <section className="viewport-wrap">
-          <Viewport scene={scene} cameraMode={cam} selected={selected} onSelect={onSelect} onMove={onMove} onRotate={onRotate} usableSeats={derived.analysis.seating.usable} lostSeats={derived.analysis.seating.lost.map((l) => l.seat)} blockedSeats={blockedSet} sightTarget={derived.analysis.sightlines.target} showLabels={labels} hiddenLayers={hidden} transformMode={tmode} walkSpeed={walkSpeed} eyeHeight={eye} canvasRef={canvasRef} />
-          <div className="viewport-legend" aria-hidden>
-            <span><i className="sw ok" /> usable seat</span>
-            <span><i className="sw blocked" /> sightline flagged</span>
-            <span><i className="sw lost" /> removed by clearance</span>
-          </div>
-          {cam === 'walk' && (
-            <div className="walk-hud">
-              <b>Walk:</b> W/A/S/D move · drag to look · Q/E turn ·
-              <label> Eye <input type="range" min={1} max={2.2} step={0.05} value={eye} onChange={(e) => setEye(Number(e.target.value))} /> {eye.toFixed(2)} m</label>
-              <label> Speed <input type="range" min={0.5} max={6} step={0.5} value={walkSpeed} onChange={(e) => setWalkSpeed(Number(e.target.value))} /></label>
-              <span className="muted"> Collisions are basic footprint checks — not an evacuation study.</span>
+        <section className={`viewport-wrap look-${look} ${cam === 'walk' ? 'is-walk' : ''}`} ref={wrapRef}>
+          <Viewport scene={scene} cameraMode={cam} style={look} quality={quality} showGrid={grid} selected={selected} onSelect={onSelect} onMove={onMove} onRotate={onRotate} usableSeats={usableSeats} lostSeats={lostSeats} blockedSeats={blockedSet} sightTarget={derived.analysis.sightlines.target} showLabels={labels} hiddenLayers={hidden} transformMode={tmode} viewCmd={viewCmd} fmtLen={fmtLen} walkSpeed={walkSpeed} eyeHeight={eye} mouseLook={mouseLook} reducedMotion={reducedMotion} walkRef={walkRef} poseRef={poseRef} onWalkStatus={setWalkStatus} onMouseLookEnd={endMouseLook} canvasRef={canvasRef} />
+          {cam !== 'walk' && look === 'design' && (
+            <div className="viewport-legend" aria-hidden>
+              <span><i className="sw ok" /> usable seat</span>
+              <span><i className="sw blocked" /> sightline flagged</span>
+              <span><i className="sw lost" /> removed by clearance</span>
             </div>
+          )}
+          {cam !== 'walk' && (
+            <button className="walk-cta" onClick={enterWalk}>
+              <span aria-hidden>▶</span> Walk through this venue
+            </button>
+          )}
+          {cam === 'walk' && (
+            <WalkOverlay scene={scene} seats={hidden.has('seating') ? [] : usableSeats} status={walkStatus} walkRef={walkRef} poseRef={poseRef} eye={eye} setEye={setEye} speed={walkSpeed} setSpeed={setWalkSpeed} mouseLook={mouseLook} setMouseLook={setMouseLook} fmtLen={fmtLen} onExit={exitWalk} />
           )}
         </section>
         <aside className="studio-right">
@@ -313,6 +421,13 @@ function StudioInner({ ev }: { ev: ShowEvent }) {
                   <Field label="Depth"><LengthInput meters={scene.room.depthM} onChange={(m) => updateScene((s) => ({ ...s, room: { ...s.room, depthM: Math.max(2, m) } }), 'room depth')} /></Field>
                   <Field label="Height"><LengthInput meters={scene.room.heightM} onChange={(m) => updateScene((s) => ({ ...s, room: { ...s.room, heightM: Math.max(2, m) } }), 'room height')} /></Field>
                 </div>
+                <Field label="Floor finish (visual only)" hint="A look for the illustrative shell — not a fact about the venue.">
+                  <select value={scene.room.finish ?? 'wood'} onChange={(e) => updateScene((s) => ({ ...s, room: { ...s.room, finish: e.target.value as NonNullable<Scene['room']['finish']> } }), 'floor finish')}>
+                    <option value="wood">Wood</option>
+                    <option value="carpet">Carpet</option>
+                    <option value="concrete">Concrete</option>
+                  </select>
+                </Field>
                 <Field label="Room dimension source" hint="Only choose “measured” if you or the venue measured this room.">
                   <select value={scene.room.source} onChange={(e) => updateScene((s) => ({ ...s, room: { ...s.room, source: e.target.value as DimsSource, note: e.target.value === 'user_measured' ? `Measured by ${user} ${nowIso().slice(0, 10)}` : s.room.note } }), 'room source')}>
                     <option value="user_proposed">Proposed / illustrative</option>

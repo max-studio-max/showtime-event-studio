@@ -1,31 +1,35 @@
 /**
- * The canonical 3D design surface. Orthographic plan and eye-level walk are
- * views *inside* the same engine and scene — not separate 2D drawings.
+ * The canonical 3D design surface. Orbit, orthographic plan and the eye-level
+ * walkthrough are cameras inside the same scene — never separate drawings.
+ * Models are drawn inside each object's true width × height × depth.
  */
-import { Canvas, useFrame, useThree } from '@react-three/fiber';
-import { Edges, Grid, Html, OrbitControls, OrthographicCamera, PerspectiveCamera, TransformControls } from '@react-three/drei';
+import { Canvas, useFrame, useThree, type ThreeEvent } from '@react-three/fiber';
+import { Html, OrbitControls, PerformanceMonitor, OrthographicCamera, PerspectiveCamera, TransformControls } from '@react-three/drei';
+import { Bloom, EffectComposer, ToneMapping, Vignette } from '@react-three/postprocessing';
+import { ToneMappingMode } from 'postprocessing';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
-import type { Scene, SceneObject, SceneLayer } from '../domain/types';
-import { footprintOf, pointInPoly, type Seat } from '../engine/geometry';
+import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
+import type { Scene, SceneLayer, SceneObject } from '../domain/types';
+import type { Seat } from '../engine/geometry';
+import { Lighting, RoomShell, type FloorFinish, type RenderStyle } from './environment';
+import { chairGeometry, ObjectModel } from './models';
+import { WalkController, type WalkHandle, type WalkPose, type WalkStatus } from './Walk';
 
 export type CameraMode = 'perspective' | 'top' | 'walk';
-
-const LAYER_COLOR: Record<SceneLayer, string> = {
-  structure: '#8a8f98',
-  stage: '#3a3346',
-  audio: '#2f6fd6',
-  lighting: '#e0a526',
-  video: '#7b4fd6',
-  seating: '#5d7a63',
-  service: '#c2593a',
-  zone: '#2aa198',
-  decor: '#a0786a',
-};
+export type ViewPreset = 'iso' | 'front' | 'side' | 'stage';
+export interface ViewCommand {
+  preset?: ViewPreset;
+  focusId?: string;
+  nonce: number;
+}
 
 interface Props {
   scene: Scene;
   cameraMode: CameraMode;
+  style: RenderStyle;
+  quality: 'high' | 'standard';
+  showGrid: boolean;
   selected: string[];
   onSelect: (id: string | null, additive: boolean) => void;
   onMove: (id: string, x: number, z: number) => void;
@@ -37,31 +41,106 @@ interface Props {
   showLabels: boolean;
   hiddenLayers: Set<SceneLayer>;
   transformMode: 'translate' | 'rotate';
+  viewCmd: ViewCommand;
+  fmtLen: (m: number) => string;
   walkSpeed: number;
   eyeHeight: number;
+  mouseLook: boolean;
+  reducedMotion: boolean;
+  walkRef: React.RefObject<WalkHandle>;
+  poseRef: React.MutableRefObject<WalkPose>;
+  onWalkStatus: (s: WalkStatus) => void;
+  onMouseLookEnd: () => void;
   canvasRef: React.MutableRefObject<HTMLCanvasElement | null>;
 }
 
-function ObjectMesh({ o, selected, onSelect }: { o: SceneObject; selected: boolean; onSelect: Props['onSelect'] }) {
-  const [w, h, d] = o.size;
-  const color = LAYER_COLOR[o.layer];
-  const isZone = o.kind === 'zone';
-  const visualOnly = o.dimsSource === 'visual_only';
+const SNAP = 0.25;
+const snap = (v: number) => Math.round(v / SNAP) * SNAP;
+
+function SelectionBox({ size, color, opacity = 1 }: { size: [number, number, number]; color: string; opacity?: number }) {
+  const [w, h, d] = size;
+  const hh = Math.max(h, 0.06);
+  const geo = useMemo(() => new THREE.EdgesGeometry(new THREE.BoxGeometry(w + 0.06, hh + 0.04, d + 0.06)), [w, hh, d]);
+  useEffect(() => () => geo.dispose(), [geo]);
   return (
-    <group position={o.position} rotation={[0, o.rotationY, 0]} name={o.id} userData={{ id: o.id }}>
-      <mesh
-        position={[0, h / 2, 0]}
-        castShadow={!isZone}
-        receiveShadow
-        onClick={(e) => {
-          e.stopPropagation();
-          onSelect(o.id, e.shiftKey);
-        }}
-      >
-        <boxGeometry args={[w, h, d]} />
-        <meshStandardMaterial color={color} transparent={isZone || visualOnly} opacity={isZone ? 0.25 : visualOnly ? 0.45 : 1} roughness={0.75} />
-        <Edges color={selected ? '#f2b33d' : visualOnly ? '#d33' : '#1b1822'} lineWidth={selected ? 3 : 1} />
-      </mesh>
+    <lineSegments geometry={geo} position={[0, hh / 2, 0]} raycast={() => null} userData={{ noRay: true }}>
+      <lineBasicMaterial color={color} transparent opacity={opacity} depthTest={false} />
+    </lineSegments>
+  );
+}
+
+interface ObjProps {
+  o: SceneObject;
+  show: boolean;
+  selected: boolean;
+  hovered: boolean;
+  interactive: boolean;
+  draggable: boolean;
+  onSelect: Props['onSelect'];
+  onMove: Props['onMove'];
+  onHover: (id: string | null) => void;
+}
+
+/** One scene object: model, selection/hover outline, click-to-select and drag-on-the-floor. */
+function ObjectGroup({ o, show, selected, hovered, interactive, draggable, onSelect, onMove, onHover }: ObjProps) {
+  const group = useRef<THREE.Group>(null);
+  const controls = useThree((s) => s.controls) as OrbitControlsImpl | null;
+  const drag = useRef<{ plane: THREE.Plane; ox: number; oz: number; moved: boolean } | null>(null);
+  const hit = useMemo(() => new THREE.Vector3(), []);
+
+  const down = (e: ThreeEvent<PointerEvent>) => {
+    if (!interactive || e.button !== 0) return;
+    e.stopPropagation();
+    onSelect(o.id, e.shiftKey);
+    if (!draggable || e.shiftKey) return;
+    const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -e.point.y);
+    drag.current = { plane, ox: e.point.x - o.position[0], oz: e.point.z - o.position[2], moved: false };
+    (e.target as Element).setPointerCapture(e.pointerId);
+    if (controls) controls.enabled = false;
+  };
+  const move = (e: ThreeEvent<PointerEvent>) => {
+    const d = drag.current;
+    if (!d || !group.current) return;
+    if (!e.ray.intersectPlane(d.plane, hit)) return;
+    const x = e.altKey ? hit.x - d.ox : snap(hit.x - d.ox);
+    const z = e.altKey ? hit.z - d.oz : snap(hit.z - d.oz);
+    if (Math.abs(x - o.position[0]) > 1e-6 || Math.abs(z - o.position[2]) > 1e-6) d.moved = true;
+    group.current.position.x = x;
+    group.current.position.z = z;
+  };
+  const up = (e: ThreeEvent<PointerEvent>) => {
+    const d = drag.current;
+    if (!d) return;
+    drag.current = null;
+    (e.target as Element).releasePointerCapture?.(e.pointerId);
+    if (controls) controls.enabled = true;
+    if (d.moved && group.current) onMove(o.id, group.current.position.x, group.current.position.z);
+  };
+
+  const isBlock = o.kind === 'seat_block';
+  return (
+    <group
+      ref={group}
+      name={o.id}
+      position={o.position}
+      rotation={[0, o.rotationY, 0]}
+      onPointerDown={down}
+      onPointerMove={move}
+      onPointerUp={up}
+      onPointerOver={(e) => interactive && (e.stopPropagation(), onHover(o.id))}
+      onPointerOut={() => interactive && onHover(null)}
+    >
+      {isBlock ? (
+        // Seats are instanced separately; the block itself is a selectable floor pad.
+        <mesh position={[0, 0.008, 0]} rotation={[-Math.PI / 2, 0, 0]} userData={{ walkSurface: 'floor' }}>
+          <planeGeometry args={[o.size[0], o.size[2]]} />
+          <meshBasicMaterial color="#5d7a63" transparent opacity={show ? 0 : selected || hovered ? 0.22 : 0.08} depthWrite={false} />
+        </mesh>
+      ) : (
+        <ObjectModel o={o} show={show} />
+      )}
+      {selected && <SelectionBox size={o.size} color="#f2b33d" />}
+      {hovered && !selected && <SelectionBox size={o.size} color="#ffffff" opacity={0.7} />}
     </group>
   );
 }
@@ -69,190 +148,225 @@ function ObjectMesh({ o, selected, onSelect }: { o: SceneObject; selected: boole
 const _m = new THREE.Matrix4();
 const _q = new THREE.Quaternion();
 const _c = new THREE.Color();
+const _up = new THREE.Vector3(0, 1, 0);
+const _p = new THREE.Vector3();
+const _s = new THREE.Vector3(1, 1, 1);
 
-function Seats({ usable, lost, blocked, block }: { usable: Seat[]; lost: Seat[]; blocked: Set<string>; block: Map<string, SceneObject> }) {
-  const all = useMemo(() => [...usable.map((s) => ({ s, state: blocked.has(`${s.blockId}:${s.row}:${s.col}`) ? 'blocked' : 'ok' })), ...lost.map((s) => ({ s, state: 'lost' }))], [usable, lost, blocked]);
-  const ref = useRef<THREE.InstancedMesh>(null);
+function Seats({ usable, lost, blocked, blocks, show, onSelect, interactive }: { usable: Seat[]; lost: Seat[]; blocked: Set<string>; blocks: Map<string, SceneObject>; show: boolean; onSelect: Props['onSelect']; interactive: boolean }) {
+  const chairs = useRef<THREE.InstancedMesh>(null);
+  const marks = useRef<THREE.InstancedMesh>(null);
+  const geo = useMemo(() => chairGeometry(), []);
+  useEffect(() => () => geo.dispose(), [geo]);
+
   useLayoutEffect(() => {
-    const mesh = ref.current;
+    const mesh = chairs.current;
     if (!mesh) return;
-    all.forEach(({ s, state }, i) => {
-      const rot = block.get(s.blockId)?.rotationY ?? 0;
-      _q.setFromAxisAngle(new THREE.Vector3(0, 1, 0), rot);
-      _m.compose(new THREE.Vector3(s.x, 0.225, s.z), _q, new THREE.Vector3(1, state === 'lost' ? 0.15 : 1, 1));
-      mesh.setMatrixAt(i, _m);
-      mesh.setColorAt(i, _c.set(state === 'ok' ? '#6f9a78' : state === 'blocked' ? '#e0a526' : '#d04545'));
+    usable.forEach((s, i) => {
+      _q.setFromAxisAngle(_up, blocks.get(s.blockId)?.rotationY ?? 0);
+      mesh.setMatrixAt(i, _m.compose(_p.set(s.x, 0, s.z), _q, _s));
+      const flagged = blocked.has(`${s.blockId}:${s.row}:${s.col}`);
+      // Showtime: upholstery. Design: analysis colours (flagged sightlines in amber).
+      mesh.setColorAt(i, _c.set(show ? '#7c1f2c' : flagged ? '#e0a526' : '#5f8f6c'));
     });
-    mesh.count = all.length;
+    mesh.count = usable.length;
     mesh.instanceMatrix.needsUpdate = true;
     if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-  }, [all, block]);
-  if (!all.length) return null;
+    mesh.computeBoundingSphere();
+  }, [usable, blocked, blocks, show]);
+
+  useLayoutEffect(() => {
+    const mesh = marks.current;
+    if (!mesh) return;
+    lost.forEach((s, i) => mesh.setMatrixAt(i, _m.compose(_p.set(s.x, 0.012, s.z), _q.setFromAxisAngle(new THREE.Vector3(1, 0, 0), -Math.PI / 2), _s)));
+    mesh.count = lost.length;
+    mesh.instanceMatrix.needsUpdate = true;
+  }, [lost]);
+
   return (
-    <instancedMesh ref={ref} args={[undefined, undefined, Math.max(all.length, 1)]} key={all.length} castShadow>
-      <boxGeometry args={[0.45, 0.45, 0.45]} />
-      <meshStandardMaterial roughness={0.8} />
-    </instancedMesh>
+    <>
+      {usable.length > 0 && (
+        <instancedMesh
+          ref={chairs}
+          key={`c${usable.length}`}
+          args={[geo, undefined, usable.length]}
+          castShadow
+          receiveShadow
+          userData={{ seatList: usable }}
+          onPointerDown={(e) => {
+            if (!interactive || e.instanceId == null || !usable[e.instanceId]) return;
+            e.stopPropagation();
+            onSelect(usable[e.instanceId].blockId, e.shiftKey);
+          }}
+        >
+          <meshStandardMaterial roughness={0.85} />
+        </instancedMesh>
+      )}
+      {/* Seats removed by clearances: flat red markers, design view only. */}
+      {!show && lost.length > 0 && (
+        <instancedMesh ref={marks} key={`l${lost.length}`} args={[undefined, undefined, lost.length]} raycast={() => null} userData={{ noRay: true }}>
+          <ringGeometry args={[0.1, 0.18, 16]} />
+          <meshBasicMaterial color="#d04545" transparent opacity={0.85} side={THREE.DoubleSide} />
+        </instancedMesh>
+      )}
+    </>
   );
 }
 
-function Room({ room }: { room: Scene['room'] }) {
-  const { widthM: w, depthM: d, heightM: h } = room;
-  return (
-    <group>
-      <mesh rotation={[-Math.PI / 2, 0, 0]} receiveShadow position={[0, -0.001, 0]}>
-        <planeGeometry args={[w, d]} />
-        <meshStandardMaterial color="#d9d3c7" roughness={1} />
-      </mesh>
-      <Grid args={[w, d]} cellSize={0.5} sectionSize={5} cellColor="#bdb5a6" sectionColor="#8f8676" fadeDistance={80} position={[0, 0.001, 0]} />
-      <mesh position={[0, h / 2, 0]}>
-        <boxGeometry args={[w, h, d]} />
-        <meshBasicMaterial transparent opacity={0} depthWrite={false} />
-        <Edges color={room.source === 'user_measured' || room.source === 'verified' ? '#2a2733' : '#9a8f7c'} />
-      </mesh>
-    </group>
-  );
-}
-
-function SelectedTransform({ id, mode, onMove, onRotate }: { id: string; mode: 'translate' | 'rotate'; onMove: Props['onMove']; onRotate: Props['onRotate'] }) {
+function RotateGizmo({ id, onRotate }: { id: string; onRotate: Props['onRotate'] }) {
   const { scene } = useThree();
   const [target, setTarget] = useState<THREE.Object3D | null>(null);
-  useEffect(() => {
-    setTarget(scene.getObjectByName(id) ?? null);
-  }, [id, scene]);
+  useEffect(() => setTarget(scene.getObjectByName(id) ?? null), [id, scene]);
   if (!target) return null;
+  return <TransformControls object={target} mode="rotate" showX={false} showZ={false} rotationSnap={Math.PI / 24} onMouseUp={() => onRotate(id, target.rotation.y)} />;
+}
+
+/** Orbit camera with animated view presets and focus-on-object. */
+function OrbitRig({ room, cmd, objects }: { room: Scene['room']; cmd: ViewCommand; objects: SceneObject[] }) {
+  const controls = useRef<OrbitControlsImpl>(null);
+  const camera = useThree((s) => s.camera);
+  const goal = useRef<{ pos: THREE.Vector3; target: THREE.Vector3 } | null>(null);
+  const span = Math.max(room.widthM, room.depthM);
+
+  useEffect(() => {
+    if (!cmd.nonce) return;
+    const c = controls.current;
+    if (cmd.focusId) {
+      const o = objects.find((x) => x.id === cmd.focusId);
+      if (!o || !c) return;
+      const target = new THREE.Vector3(o.position[0], o.position[1] + o.size[1] / 2, o.position[2]);
+      const dir = camera.position.clone().sub(c.target).normalize();
+      goal.current = { target, pos: target.clone().add(dir.multiplyScalar(Math.max(...o.size) * 1.6 + 4)) };
+      return;
+    }
+    const y = room.heightM * 0.5 + span * 0.35;
+    const k = span * 0.95;
+    const pos: Record<ViewPreset, [number, number, number]> = { iso: [span * 0.75, span * 0.7, span * 0.85], front: [0, y, room.depthM / 2 + k], side: [room.widthM / 2 + k, y, 0], stage: [0, y, -room.depthM / 2 - k] };
+    goal.current = { pos: new THREE.Vector3(...pos[cmd.preset ?? 'iso']), target: new THREE.Vector3(0, room.heightM * 0.2, 0) };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cmd.nonce]);
+
+  useFrame((_, dt) => {
+    const g = goal.current;
+    const c = controls.current;
+    if (!g || !c) return;
+    const a = 1 - Math.exp(-Math.min(dt, 0.1) * 6);
+    camera.position.lerp(g.pos, a);
+    c.target.lerp(g.target, a);
+    c.update();
+    if (camera.position.distanceTo(g.pos) < 0.02) goal.current = null;
+  });
+
   return (
-    <TransformControls
-      object={target}
-      mode={mode}
-      showY={mode === 'rotate'}
-      showX={mode === 'translate'}
-      showZ={mode === 'translate'}
-      translationSnap={0.25}
-      rotationSnap={Math.PI / 24}
-      onMouseUp={() => {
-        if (mode === 'translate') onMove(id, target.position.x, target.position.z);
-        else onRotate(id, target.rotation.y);
-      }}
-    />
+    <>
+      <PerspectiveCamera makeDefault position={[span * 0.75, span * 0.7, span * 0.85]} fov={42} near={0.1} far={span * 12} />
+      <OrbitControls ref={controls} makeDefault enableDamping dampingFactor={0.12} target={[0, room.heightM * 0.2, 0]} maxPolarAngle={Math.PI / 2 - 0.03} minDistance={1.5} maxDistance={span * 5} onStart={() => (goal.current = null)} />
+    </>
   );
 }
 
-function Walk({ scene, speed, eye }: { scene: Scene; speed: number; eye: number }) {
-  const { camera, gl } = useThree();
-  const keys = useRef(new Set<string>());
-  const yaw = useRef(Math.PI);
-  const pitch = useRef(0);
-  useEffect(() => {
-    camera.position.set(0, eye, scene.room.depthM / 2 - 2);
-    const down = (e: KeyboardEvent) => {
-      if ((e.target as HTMLElement)?.tagName === 'INPUT') return;
-      keys.current.add(e.key.toLowerCase());
-    };
-    const up = (e: KeyboardEvent) => keys.current.delete(e.key.toLowerCase());
-    let dragging = false;
-    const md = () => (dragging = true);
-    const mu = () => (dragging = false);
-    const mm = (e: MouseEvent) => {
-      if (!dragging) return;
-      yaw.current -= e.movementX * 0.004;
-      pitch.current = Math.max(-1.2, Math.min(1.2, pitch.current - e.movementY * 0.004));
-    };
-    window.addEventListener('keydown', down);
-    window.addEventListener('keyup', up);
-    gl.domElement.addEventListener('mousedown', md);
-    window.addEventListener('mouseup', mu);
-    window.addEventListener('mousemove', mm);
-    return () => {
-      window.removeEventListener('keydown', down);
-      window.removeEventListener('keyup', up);
-      gl.domElement.removeEventListener('mousedown', md);
-      window.removeEventListener('mouseup', mu);
-      window.removeEventListener('mousemove', mm);
-    };
-    // Camera starts at the back of house once per entry into walk mode.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-  const obstacles = useMemo(() => scene.objects.filter((o) => !o.hidden && o.kind !== 'zone' && o.kind !== 'door').map((o) => footprintOf(o, 0.2)), [scene]);
-  useFrame((_, dt) => {
-    const k = keys.current;
-    const f = (k.has('w') || k.has('arrowup') ? 1 : 0) - (k.has('s') || k.has('arrowdown') ? 1 : 0);
-    const s = (k.has('d') || k.has('arrowright') ? 1 : 0) - (k.has('a') || k.has('arrowleft') ? 1 : 0);
-    if (k.has('q')) yaw.current += dt * 1.5;
-    if (k.has('e')) yaw.current -= dt * 1.5;
-    const step = speed * Math.min(dt, 0.1);
-    const fx = -Math.sin(yaw.current);
-    const fz = -Math.cos(yaw.current);
-    // Right vector is forward rotated −90° about Y.
-    const rx = Math.cos(yaw.current);
-    const rz = -Math.sin(yaw.current);
-    const tx = camera.position.x + (fx * f + rx * s) * step;
-    const tz = camera.position.z + (fz * f + rz * s) * step;
-    const hx = scene.room.widthM / 2 - 0.3;
-    const hz = scene.room.depthM / 2 - 0.3;
-    const blocked = obstacles.some((fp) => pointInPoly([tx, tz], fp.corners));
-    if (!blocked && Math.abs(tx) < hx && Math.abs(tz) < hz) camera.position.set(tx, eye, tz);
-    else camera.position.y = eye;
-    camera.rotation.set(pitch.current, yaw.current, 0, 'YXZ');
-  });
-  return null;
+function PlanRig({ room }: { room: Scene['room'] }) {
+  const size = useThree((s) => s.size);
+  const zoom = Math.max(4, Math.min(size.width / (room.widthM + 3), size.height / (room.depthM + 3)));
+  return (
+    <>
+      <OrthographicCamera makeDefault position={[0, 80, 0.001]} zoom={zoom} near={0.1} far={300} />
+      <OrbitControls makeDefault enableRotate={false} enableDamping dampingFactor={0.15} target={[0, 0, 0]} />
+    </>
+  );
 }
 
+/**
+ * Light post-processing only: bloom on emissive lamps/screens, a vignette and
+ * filmic tone mapping. Screen-space ambient occlusion was tried and removed —
+ * its shader takes Direct3D drivers minutes to compile and freezes the page.
+ */
+function Effects({ show }: { show: boolean }) {
+  return (
+    <EffectComposer multisampling={0} enableNormalPass={false}>
+      <Bloom luminanceThreshold={1} luminanceSmoothing={0.25} intensity={show ? 0.9 : 0.25} resolutionScale={0.5} />
+      <Vignette offset={0.3} darkness={show ? 0.7 : 0.25} />
+      <ToneMapping mode={ToneMappingMode.ACES_FILMIC} />
+    </EffectComposer>
+  );
+}
+
+const NO_SEATS: Seat[] = [];
+const LABELLED = new Set(['stage_deck', 'seat_block', 'bar', 'merch', 'checkin', 'mixer', 'zone', 'screen', 'door']);
+
 export function Viewport(p: Props) {
-  const visible = p.scene.objects.filter((o) => !o.hidden && !p.hiddenLayers.has(o.layer));
+  const [hovered, setHovered] = useState<string | null>(null);
+  // Drops to a lighter pipeline by itself if the frame rate stays low (integrated GPUs, big scenes).
+  const [lite, setLite] = useState(false);
+  const show = p.style === 'show';
+  const walk = p.cameraMode === 'walk';
+  const visible = useMemo(() => p.scene.objects.filter((o) => !o.hidden && !p.hiddenLayers.has(o.layer)), [p.scene.objects, p.hiddenLayers]);
   const blocks = useMemo(() => new Map(p.scene.objects.filter((o) => o.kind === 'seat_block').map((o) => [o.id, o])), [p.scene.objects]);
-  const span = Math.max(p.scene.room.widthM, p.scene.room.depthM);
-  const primary = p.selected[0];
-  const primaryObj = p.scene.objects.find((o) => o.id === primary);
+  const fixtures = useMemo(() => visible.filter((o) => o.kind === 'light_fixture'), [visible]);
+  const seatsOn = !p.hiddenLayers.has('seating');
+  const primary = p.selected.length === 1 ? p.scene.objects.find((o) => o.id === p.selected[0]) : undefined;
+  const finish: FloorFinish = p.scene.room.finish ?? 'wood';
+
+  useEffect(() => {
+    const el = p.canvasRef.current;
+    if (el) el.style.cursor = walk ? 'crosshair' : hovered ? (p.transformMode === 'translate' ? 'grab' : 'pointer') : 'default';
+  }, [hovered, walk, p.transformMode, p.canvasRef]);
+  useEffect(() => {
+    if (walk) setHovered(null);
+  }, [walk]);
+
   return (
     <Canvas
-      shadows
-      gl={{ preserveDrawingBuffer: true, antialias: true }}
-      onCreated={({ gl }) => (p.canvasRef.current = gl.domElement)}
-      onPointerMissed={(e) => e.button === 0 && p.cameraMode !== 'walk' && p.onSelect(null, false)}
+      shadows="percentage"
+      dpr={p.quality === 'high' && !lite ? [1, 1.5] : 1}
+      gl={{ preserveDrawingBuffer: true, antialias: true, powerPreference: 'high-performance' }}
+      onCreated={({ gl }) => {
+        p.canvasRef.current = gl.domElement;
+        gl.toneMapping = THREE.ACESFilmicToneMapping;
+      }}
+      onPointerMissed={(e) => e.button === 0 && !walk && p.onSelect(null, false)}
       aria-label="3D scene viewport"
     >
-      <color attach="background" args={['#efebe4']} />
-      <hemisphereLight args={['#ffffff', '#b8ad98', 0.9]} />
-      <directionalLight position={[span * 0.4, span, span * 0.6]} intensity={1.3} castShadow shadow-mapSize={[2048, 2048]} shadow-camera-left={-span} shadow-camera-right={span} shadow-camera-top={span} shadow-camera-bottom={-span} />
-      {p.cameraMode === 'perspective' && <PerspectiveCamera makeDefault position={[span * 0.8, span * 0.7, span * 0.9]} fov={45} />}
-      {p.cameraMode === 'top' && <OrthographicCamera makeDefault position={[0, 60, 0.001]} zoom={Math.min(900 / span, 60)} near={0.1} far={200} />}
-      {p.cameraMode === 'walk' && <PerspectiveCamera makeDefault fov={70} near={0.05} />}
-      {p.cameraMode !== 'walk' && <OrbitControls makeDefault enableRotate={p.cameraMode === 'perspective'} target={[0, 0, 0]} maxPolarAngle={Math.PI / 2 - 0.02} />}
-      {p.cameraMode === 'walk' && <Walk scene={p.scene} speed={p.walkSpeed} eye={p.eyeHeight} />}
-      <Room room={p.scene.room} />
-      {visible.filter((o) => o.kind !== 'seat_block').map((o) => (
-        <ObjectMesh key={o.id} o={o} selected={p.selected.includes(o.id)} onSelect={p.onSelect} />
+      <PerformanceMonitor ms={300} iterations={6} threshold={0.8} bounds={() => [28, 50]} onDecline={() => setLite(true)} />
+      <Lighting scene={p.scene} style={p.style} fixtures={fixtures} />
+      {p.cameraMode === 'perspective' && <OrbitRig room={p.scene.room} cmd={p.viewCmd} objects={p.scene.objects} />}
+      {p.cameraMode === 'top' && <PlanRig room={p.scene.room} />}
+      {walk && (
+        <>
+          <PerspectiveCamera makeDefault fov={72} near={0.05} far={400} />
+          <WalkController ref={p.walkRef} scene={p.scene} seats={seatsOn ? p.usableSeats : []} blockedSeats={p.blockedSeats} speed={p.walkSpeed} eye={p.eyeHeight} mouseLook={p.mouseLook} reducedMotion={p.reducedMotion} poseRef={p.poseRef} onStatus={p.onWalkStatus} onMouseLookEnd={p.onMouseLookEnd} />
+        </>
+      )}
+
+      <RoomShell room={p.scene.room} style={p.style} showGrid={p.showGrid && !walk} finish={finish} />
+      {visible.map((o) => (
+        <ObjectGroup key={o.id} o={o} show={show} selected={!walk && p.selected.includes(o.id)} hovered={hovered === o.id} interactive={!walk} draggable={p.transformMode === 'translate' && !o.locked} onSelect={p.onSelect} onMove={p.onMove} onHover={setHovered} />
       ))}
-      {!p.hiddenLayers.has('seating') && <Seats usable={p.usableSeats} lost={p.lostSeats} blocked={p.blockedSeats} block={blocks} />}
-      {/* Seat blocks: a thin selectable footprint under the seats */}
-      {visible.filter((o) => o.kind === 'seat_block').map((o) => (
-        <group key={o.id} name={o.id} position={o.position} rotation={[0, o.rotationY, 0]}>
-          <mesh position={[0, 0.01, 0]} onClick={(e) => (e.stopPropagation(), p.onSelect(o.id, e.shiftKey))}>
-            <boxGeometry args={[o.size[0], 0.02, o.size[2]]} />
-            <meshStandardMaterial color="#5d7a63" transparent opacity={0.25} />
-            <Edges color={p.selected.includes(o.id) ? '#f2b33d' : '#5d7a63'} lineWidth={p.selected.includes(o.id) ? 3 : 1} />
-          </mesh>
-        </group>
-      ))}
-      {p.sightTarget && p.cameraMode !== 'walk' && (
-        <mesh position={p.sightTarget}>
-          <sphereGeometry args={[0.12, 16, 16]} />
+      {seatsOn && <Seats usable={p.usableSeats} lost={walk ? NO_SEATS : p.lostSeats} blocked={p.blockedSeats} blocks={blocks} show={show} onSelect={p.onSelect} interactive={!walk} />}
+
+      {p.sightTarget && !walk && !show && (
+        <mesh position={p.sightTarget} raycast={() => null}>
+          <sphereGeometry args={[0.1, 16, 16]} />
           <meshBasicMaterial color="#f2b33d" />
         </mesh>
       )}
-      {p.showLabels &&
-        p.cameraMode !== 'walk' &&
+      {p.showLabels && !walk &&
         visible
-          .filter((o) => ['stage_deck', 'seat_block', 'bar', 'merch', 'checkin', 'mixer', 'zone', 'screen', 'door'].includes(o.kind))
+          .filter((o) => LABELLED.has(o.kind) && o.id !== primary?.id)
           .map((o) => (
-            <Html key={`l-${o.id}`} position={[o.position[0], o.position[1] + o.size[1] + 0.3, o.position[2]]} center className="scene-label" zIndexRange={[10, 0]}>
+            <Html key={`l-${o.id}`} position={[o.position[0], o.position[1] + o.size[1] + 0.35, o.position[2]]} center className={`scene-label ${show ? 'dark' : ''}`} zIndexRange={[10, 0]}>
               {o.label}
             </Html>
           ))}
-      {primary && primaryObj && !primaryObj.locked && p.cameraMode !== 'walk' && p.selected.length === 1 && (
-        <SelectedTransform key={`${primary}-${p.transformMode}-${primaryObj.position.join(',')}-${primaryObj.rotationY}`} id={primary} mode={p.transformMode} onMove={p.onMove} onRotate={p.onRotate} />
+      {primary && !walk && (
+        <Html position={[primary.position[0], primary.position[1] + primary.size[1] + 0.45, primary.position[2]]} center className="scene-label sel" zIndexRange={[11, 0]}>
+          <b>{primary.label}</b>
+          <span>
+            {p.fmtLen(primary.size[0])} × {p.fmtLen(primary.size[2])} × {p.fmtLen(primary.size[1])} h
+          </span>
+        </Html>
       )}
+      {primary && !primary.locked && p.cameraMode === 'perspective' && p.transformMode === 'rotate' && <RotateGizmo key={`${primary.id}-${primary.position.join(',')}-${primary.rotationY}`} id={primary.id} onRotate={p.onRotate} />}
+      {p.quality === 'high' && !lite && <Effects show={show} />}
     </Canvas>
   );
 }

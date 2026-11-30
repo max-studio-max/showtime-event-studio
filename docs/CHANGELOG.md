@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0 — 2026-11-29
+
+Polished 3D Studio and venue walkthrough.
+
+- Detailed procedural models for every object kind, drawn inside each object's true footprint; instanced auditorium chairs.
+- Venue shell (walls, ceiling, house lights, wood/carpet/concrete floor — visual only) and two looks: Design (daylight, analysis colours) and Showtime (house down, stage wash).
+- Walkthrough: WASD/drag/click-to-walk, sit in any seat (shows sightline screening result), step onto the stage, named viewpoints, guided tour, minimap, wall sliding and deck/step levels (`src/engine/walk.ts`, 10 tests).
+- Drag objects on the floor, hover/selection outlines with size label, view presets, full screen, keyboard shortcuts.
+- Light post-processing (bloom, vignette, filmic tone mapping) with automatic fallback on slow GPUs; MSAA in the effects pass removed (was 4 fps on integrated graphics, now 30).
+
 ## 0.2.0 — 2026-11-08
 
 Live data, discovery and source verification (docs/SHOWTIME_LIVE_DATA_INTEGRATION_SPEC.md).
